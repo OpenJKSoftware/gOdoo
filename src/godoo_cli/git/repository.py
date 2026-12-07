@@ -11,7 +11,6 @@ from git.exc import (
     InvalidGitRepositoryError,
     NoSuchPathError,
 )
-from gitdb import GitDB, LooseObjectDB
 
 LOGGER = logging.getLogger(__name__)
 
@@ -79,9 +78,11 @@ class GitRepository:
         return str(self._require_repo().git.rev_parse("--verify", expression)).strip()
 
     def metadata_resolve(self, expression: str) -> str:
-        """Resolve an existing object using GitDB without starting Git."""
-        repo = Repo(self.path, odbt=cast(type[LooseObjectDB], GitDB))
-        return repo.commit(expression).hexsha
+        """Resolve a local commit with Git's pack handling and disable lazy fetches."""
+        result = self._require_repo().git.rev_parse(
+            "--verify", "--end-of-options", f"{expression}^{{commit}}", env={"GIT_NO_LAZY_FETCH": "1"}
+        )
+        return str(result).strip()
 
     def head_commit(self) -> str:
         """Return the current HEAD commit ID."""
