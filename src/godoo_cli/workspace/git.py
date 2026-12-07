@@ -8,14 +8,13 @@ import tempfile
 from collections.abc import Iterator
 from contextlib import contextmanager
 from pathlib import Path
-from typing import NoReturn, cast
+from typing import NoReturn
 from urllib.parse import quote, unquote, urlsplit
 
 from git import Repo
 from git.exc import GitCommandError, GitError
 from git.refs import SymbolicReference
 from git.repo.fun import find_worktree_git_dir
-from gitdb import GitDB, LooseObjectDB
 
 from ..git import GitRepository, GitUrl, native_git_result, repository
 from ..helpers.hashing import fingerprint
@@ -1023,23 +1022,23 @@ def select_repo_unlocked(
 def _metadata_ref(pool: Path, url: str, branch: str, commit: str) -> str:
     """Resolve a pin or tracking ref from the local object database."""
     if commit:
-        expression = f"{commit}^{{commit}}"
+        expression = commit
     else:
         remote_name = f"godoo-{fingerprint(GitUrl(url).canonical, 16)}"
-        expression = f"refs/remotes/{remote_name}/{branch}^{{commit}}"
+        expression = f"refs/remotes/{remote_name}/{branch}"
     return _metadata_commit(pool, expression, pool_root=pool.parent)
 
 
 def _metadata_commit(pool: Path, expression: str, *, pool_root: Path) -> str:
-    """Resolve one existing commit without starting a Git process."""
+    """Verify one selected commit using the local object database."""
     try:
         return _repo(pool).metadata_resolve(expression)
     except (GitError, OSError, RuntimeError, ValueError) as error:
-        workspace_fail(f"Selected commit is missing from managed repository; run workspace sync: {pool_root}: {error}")
+        workspace_fail(f"Unable to resolve selected commit in managed repository {pool_root}: {error}")
 
 
 def _metadata_worktree_head(pool: Path, path: Path, branch: str) -> str:
-    """Read a linked worktree HEAD through GitPython's symbolic reference API."""
+    """Read the linked worktree's branch and SHA for comparison with the verified commit."""
     gitdir = find_worktree_git_dir(path / ".git")
     if gitdir is None:
         workspace_fail(f"Managed source worktree has no valid Git directory pointer: {path}")
@@ -1048,10 +1047,10 @@ def _metadata_worktree_head(pool: Path, path: Path, branch: str) -> str:
     if metadata.parent != common_dir / "worktrees":
         workspace_fail(f"Managed source Git metadata is outside its pool: {metadata}")
     try:
-        metadata_repo = Repo(common_dir, odbt=cast(type[LooseObjectDB], GitDB))
+        metadata_repo = Repo(common_dir)
         head = SymbolicReference(metadata_repo, f"{metadata.relative_to(common_dir)}/HEAD")
         head_ref = head.ref.path
-        head_commit = head.commit.hexsha
+        head_commit = head.dereference_recursive(metadata_repo, head.path)
     except (GitError, OSError, RuntimeError, ValueError) as error:
         workspace_fail(f"Unable to read managed source worktree HEAD at {path}: {error}")
     if head_ref != f"refs/heads/{branch}":

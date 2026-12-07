@@ -3,10 +3,12 @@
 import logging
 import os
 import subprocess
+import sys
 import threading
 from concurrent.futures import ProcessPoolExecutor
 from functools import partial
 from pathlib import Path
+from unittest.mock import patch
 
 import pytest
 
@@ -88,10 +90,8 @@ def _selected_repo(repo: GodooGitRepo, *, root: Path, role: str = "odoo"):
 
 
 @pytest.mark.parametrize("selection", ["branch", "pin", "merge"])
-def test_fast_source_selection_uses_metadata_and_allows_live_edits(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, selection: str
-) -> None:
-    """Select branch, pin, and merge worktrees without status scans or Git processes."""
+def test_fast_source_selection_uses_metadata_and_allows_live_edits(tmp_path: Path, selection: str) -> None:
+    """Select branch, pin, and merge worktrees using only local revision lookups."""
     working, remote, initial = _remote(tmp_path)
     if selection == "branch":
         repo = GodooGitRepo(url=remote.as_uri(), branch="19.0")
@@ -108,14 +108,13 @@ def test_fast_source_selection_uses_metadata_and_allows_live_edits(
     synced = _sync_repo(repo, root=root, default_branch="19.0", role="odoo")
     (synced.host_path / "shared.txt").write_text("local edit\n", encoding="utf-8")
 
-    def forbid_git_process(*_args: object, **_kwargs: object) -> None:
-        message = "fast selection started a Git process"
-        raise AssertionError(message)
-
-    with monkeypatch.context() as patch:
-        patch.setattr(Git, "execute", forbid_git_process)
+    with patch.object(Git, "execute", autospec=True, side_effect=Git.execute) as execute:
         selected = _selected_repo(repo, root=root)
 
+    assert execute.call_args_list
+    for call in execute.call_args_list:
+        assert call.args[1][1:4] == ["rev-parse", "--verify", "--end-of-options"]
+        assert call.kwargs["env"]["GIT_NO_LAZY_FETCH"] == "1"
     assert selected.host_path == synced.host_path
     assert selected.base_commit == synced.base_commit
     assert selected.merge_commits == synced.merge_commits
@@ -125,9 +124,56 @@ def test_fast_source_selection_uses_metadata_and_allows_live_edits(
         _inspect_repo(repo, root=root, default_branch="19.0", role="odoo")
 
 
-def test_fast_source_selection_relocates_with_relative_worktree_metadata(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
-) -> None:
+def test_fast_source_selection_with_more_git_packs_than_file_descriptors(tmp_path: Path) -> None:
+    """Resolve the selected worktree when the Git pool has more packs than the open-file limit."""
+    _working, remote, initial = _remote(tmp_path)
+    root = tmp_path / "sources"
+    repo = GodooGitRepo(url=remote.as_uri(), branch="19.0", commit=initial)
+    source = _sync_repo(repo, root=root, default_branch="19.0", role="odoo")
+    pool = _worktree_pool(source.host_path)
+    pack_prefix = pool / "objects" / "pack" / "pack"
+    for index in range(32):
+        blob = subprocess.run(
+            ["git", "-C", str(pool), "hash-object", "-w", "--stdin"],
+            input=f"Blob {index}\n",
+            text=True,
+            capture_output=True,
+            check=True,
+        ).stdout
+        subprocess.run(
+            ["git", "-C", str(pool), "pack-objects", str(pack_prefix)],
+            input=blob,
+            text=True,
+            capture_output=True,
+            check=True,
+        )
+
+    script = """
+import resource
+import sys
+from pathlib import Path
+
+from godoo_cli.models import GodooGitRepo
+from godoo_cli.workspace.git import select_repo_unlocked
+
+_, hard_limit = resource.getrlimit(resource.RLIMIT_NOFILE)
+resource.setrlimit(resource.RLIMIT_NOFILE, (32, hard_limit))
+root, url, commit = sys.argv[1:]
+repo = GodooGitRepo(url=url, branch="19.0", commit=commit)
+source = select_repo_unlocked(repo, root=Path(root), default_branch="19.0", role="odoo")
+print(source.resolved_commit)
+"""
+    result = subprocess.run(
+        [sys.executable, "-c", script, str(root), repo.url, initial],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert result.returncode == 0, result.stderr
+    assert result.stdout.strip() == initial
+
+
+def test_fast_source_selection_relocates_with_relative_worktree_metadata(tmp_path: Path) -> None:
     """A moved shared source root is resolved from its current project setting."""
     _working, remote, _initial = _remote(tmp_path)
     repo = GodooGitRepo(url=remote.as_uri(), branch="19.0")
@@ -136,11 +182,6 @@ def test_fast_source_selection_relocates_with_relative_worktree_metadata(
     moved_root = tmp_path / "relocated sources"
     original_root.rename(moved_root)
 
-    def forbid_git_process(*_args: object, **_kwargs: object) -> None:
-        message = "fast selection started a Git process"
-        raise AssertionError(message)
-
-    monkeypatch.setattr(Git, "execute", forbid_git_process)
     selected = _selected_repo(repo, root=moved_root)
 
     assert selected.host_path == moved_root / "19.0"
